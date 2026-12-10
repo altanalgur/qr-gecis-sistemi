@@ -2,32 +2,29 @@ from datetime import datetime
 import time
 import cv2
 from tinydb import Query, TinyDB
+from seri_baglanti import STM32SeriBaglanti
 
-# STM32 kartı elindeyken True yap; kart bağlı değilken test için False tut
-STM32_AKTIF = False
-SERI_PORT = "COM3"  # Aygıt Yöneticisi'nden STM32'nin COM portunu kontrol et
 BAUD_RATE = 115200
 BEKLEME_SURESI = 3.0  # Aynı QR kodun tekrar işlenmesi için bekleme süresi (saniye)
 
-# --- Seri Port Bağlantısı ---
-ser = None
-if STM32_AKTIF:
-  import serial
-
-  try:
-    ser = serial.Serial(SERI_PORT, BAUD_RATE, timeout=1)
-    time.sleep(2)
-    print(f"[INFO] {SERI_PORT} portuna bağlanıldı.")
-  except serial.SerialException as e:
-    print(f"[HATA] Seri port açılamadı: {e}")
-    STM32_AKTIF = False
+# --- Otomatik Seri Port Bağlantısı (NUCLEO-G474RE / ST-LINK) ---
+stm32 = STM32SeriBaglanti(baudrate=BAUD_RATE, timeout=1.0)
+if stm32.baglan():
+  print(f"[INFO] STM32 seri portu bulundu ve bağlanıldı: {stm32.port}")
+else:
+  print(
+      "[INFO] Şu an bağlı STM32/COM portu bulunamadı. USB takıldığında"
+      " otomatik taranacak."
+  )
 
 
 def stm32_komut_gonder(komut: str):
   """STM32'ye tek karakterlik komut ('1' veya '0') gönderir."""
-  print(f"[STM32] Komut gönderildi: '{komut}'")
-  if STM32_AKTIF and ser and ser.is_open:
-    ser.write(komut.encode("utf-8"))
+  yanit = stm32.komut_gonder(komut)
+  if yanit is not None:
+    print(f"[STM32] '{komut}' gönderildi ({stm32.port}) -> Yanıt: {yanit}")
+  else:
+    print(f"[STM32] '{komut}' gönderilemedi (port bağlı değil).")
 
 
 # --- NoSQL Veritabanı (TinyDB) ---
@@ -58,61 +55,68 @@ son_okuma_zamani = 0.0
 
 if not cap.isOpened():
   print("[HATA] Kamera açılamadı.")
+  stm32.kapat()
   exit()
 
 print("[INFO] Sistem çalışıyor. Çıkmak için 'q' tuşuna basın.")
 
-while True:
-  ret, frame = cap.read()
-  if not ret:
-    print("[HATA] Kameradan görüntü alınamadı.")
-    break
+try:
+  while True:
+    ret, frame = cap.read()
+    if not ret:
+      print("[HATA] Kameradan görüntü alınamadı.")
+      break
 
-  veri, points, _ = qr_detector.detectAndDecode(frame)
-  mesaj = "QR Kod Bekleniyor..."
-  renk = (255, 255, 0)
+    veri, points, _ = qr_detector.detectAndDecode(frame)
+    mesaj = "QR Kod Bekleniyor..."
+    renk = (255, 255, 0)
 
-  if points is not None:
-    pts = points.astype(int).reshape(-1, 2)
-    for i in range(len(pts)):
-      cv2.line(
-          frame, tuple(pts[i]), tuple(pts[(i + 1) % len(pts)]), (0, 255, 255), 2
-      )
+    if points is not None:
+      pts = points.astype(int).reshape(-1, 2)
+      for i in range(len(pts)):
+        cv2.line(
+            frame,
+            tuple(pts[i]),
+            tuple(pts[(i + 1) % len(pts)]),
+            (0, 255, 255),
+            2,
+        )
 
-  if veri:
-    simdi = time.time()
-    if veri != son_okunan_qr or (simdi - son_okuma_zamani) > BEKLEME_SURESI:
-      son_okunan_qr = veri
-      son_okuma_zamani = simdi
+    if veri:
+      simdi = time.time()
+      if veri != son_okunan_qr or (simdi - son_okuma_zamani) > BEKLEME_SURESI:
+        son_okunan_qr = veri
+        son_okuma_zamani = simdi
 
-      eslesen = izinliler_tablosu.get(User.qr_icerik == veri)
-      if eslesen:
-        kisi_adi = eslesen.get("ad_soyad", "Bilinmeyen")
-        mesaj = f"IZINLI: {kisi_adi}"
-        renk = (0, 255, 0)
-        log_kaydet(veri, "IZINLI", kisi_adi)
-        stm32_komut_gonder("1")
+        eslesen = izinliler_tablosu.get(User.qr_icerik == veri)
+        if eslesen:
+          kisi_adi = eslesen.get("ad_soyad", "Bilinmeyen")
+          mesaj = f"IZINLI: {kisi_adi}"
+          renk = (0, 255, 0)
+          log_kaydet(veri, "IZINLI", kisi_adi)
+          stm32_komut_gonder("1")
+        else:
+          mesaj = f"IZINSIZ: {veri}"
+          renk = (0, 0, 255)
+          log_kaydet(veri, "IZINSIZ", "Tanimsiz")
+          stm32_komut_gonder("0")
       else:
-        mesaj = f"IZINSIZ: {veri}"
-        renk = (0, 0, 255)
-        log_kaydet(veri, "IZINSIZ", "Tanimsiz")
-        stm32_komut_gonder("0")
-    else:
-      eslesen = izinliler_tablosu.get(User.qr_icerik == veri)
-      if eslesen:
-        mesaj = f"IZINLI: {eslesen.get('ad_soyad', '')}"
-        renk = (0, 255, 0)
-      else:
-        mesaj = f"IZINSIZ: {veri}"
-        renk = (0, 0, 255)
+        eslesen = izinliler_tablosu.get(User.qr_icerik == veri)
+        if eslesen:
+          mesaj = f"IZINLI: {eslesen.get('ad_soyad', '')}"
+          renk = (0, 255, 0)
+        else:
+          mesaj = f"IZINSIZ: {veri}"
+          renk = (0, 0, 255)
 
-  cv2.putText(frame, mesaj, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, renk, 2)
-  cv2.imshow("QR Gecis Kontrol", frame)
+    cv2.putText(
+        frame, mesaj, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, renk, 2
+    )
+    cv2.imshow("QR Gecis Kontrol", frame)
 
-  if cv2.waitKey(1) & 0xFF == ord("q"):
-    break
-
-cap.release()
-cv2.destroyAllWindows()
-if ser and ser.is_open:
-  ser.close()
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+      break
+finally:
+  cap.release()
+  cv2.destroyAllWindows()
+  stm32.kapat()
